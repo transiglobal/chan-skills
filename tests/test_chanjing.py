@@ -106,6 +106,48 @@ class ChanjingCLI(unittest.TestCase):
             "person_task_id": "task_avatar", "audio": {"type": "tts", "language": "cn", "tts": {"audio_man": "task_voice", "text": ["口播"], "speed": 1.2}},
         })
 
+    def test_tts_submit_query_and_download_use_owner_authenticated_routes(self):
+        audio_path = "/v1/tasks/task_speech/artifacts/audio/content"
+        finished = {
+            "id": "task_speech", "type": "tts", "status": 9,
+            "full": {"url": audio_path, "duration": 1.25},
+            "subtitles": [{"start_time": 0, "end_time": 1.25, "subtitle": "你好"}],
+        }
+        self.transport.side_effect = [
+            response({"code": 0, "data": {"task_id": "task_speech"}}),
+            response({"code": 0, "data": finished}),
+            response(b"test speech", "audio/wav"),
+        ]
+        task = self.run_cli("create-tts", "--voice-task-id", "task_voice", "--text", "你好",
+                            "--speed", "1.25", "--pitch", "-2")
+        self.assertEqual(task, "task_speech")
+        self.assertEqual(json.loads(self.run_cli("tts-status", "--id", task)), finished)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "speech.wav"
+            self.run_cli("download", "--id", task, "--type", "audio", "--output", str(output))
+            self.assertEqual(output.read_bytes(), b"test speech")
+        submit, query, download = [call.args[0] for call in self.transport.call_args_list]
+        self.assert_trapi(submit, "POST", NATIVE + "/create_audio_task")
+        self.assertEqual(json.loads(submit.data), {
+            "audio_man": "task_voice", "text": {"text": "你好"}, "speed": 1.25, "pitch": -2,
+        })
+        self.assert_trapi(query, "POST", NATIVE + "/audio_task_state")
+        self.assertEqual(json.loads(query.data), {"task_id": "task_speech"})
+        self.assert_trapi(download, "GET", BASE + audio_path)
+
+    def test_tts_accepts_an_explicit_public_voice_without_listing_voices(self):
+        public_id = "a" * 32
+        self.transport.return_value = response({"code": 0, "data": {"task_id": "task_public"}})
+        self.assertEqual(
+            self.run_cli("create-tts", "--public-voice-id", public_id, "--text", "Hello", "--aigc-watermark"),
+            "task_public",
+        )
+        self.transport.assert_called_once()
+        request = self.transport.call_args.args[0]
+        self.assert_trapi(request, "POST", NATIVE + "/create_audio_task")
+        self.assertEqual(json.loads(request.data)["audio_man"], public_id)
+        self.assertIs(json.loads(request.data)["aigc_watermark"], True)
+
     def test_download_only_the_requested_video_and_reject_partial_content(self):
         clip = b"test video bytes"
         self.transport.side_effect = [
@@ -129,6 +171,8 @@ class ChanjingCLI(unittest.TestCase):
             self.run_cli(command, code=2)
         self.run_cli("status", "--id", "C-private-avatar", code=2)
         self.run_cli("create-video", "--person-task-id", "task_avatar", "--voice-task-id", "C-Audio-private-voice", "--text", "Hello", code=2)
+        self.run_cli("create-tts", "--public-voice-id", "C-Audio-private-voice", "--text", "Hello", code=2)
+        self.run_cli("create-tts", "--voice-task-id", "C-Audio-private-voice", "--text", "Hello", code=2)
         self.transport.assert_not_called()
 
     def test_missing_token_and_unknown_tasks_never_fall_back_to_upstream(self):

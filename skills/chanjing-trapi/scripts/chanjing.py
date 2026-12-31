@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train Chanjing avatars and voices and render talking videos through TRAPI."""
+"""Train avatars and voices, synthesize speech, and render talking videos through TRAPI."""
 
 import argparse
 import http.client
@@ -64,8 +64,16 @@ def task_id(value):
     return value
 
 
+def public_voice_id(value):
+    if value.lower().startswith(("task_", "c-audio-")) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        raise argparse.ArgumentTypeError("use a public Chanjing voice ID or select --voice-task-id")
+    return value
+
+
 def submit(path, body):
     value = trapi_json(CHANJING + path, body)
+    if isinstance(value, dict):
+        value = value.get("task_id")
     if not isinstance(value, str) or not TASK_ID.fullmatch(value):
         raise SkillError("TRAPI did not return a valid task ID")
     return value
@@ -114,6 +122,20 @@ def create_voice(args):
     })
 
 
+def create_tts(args):
+    if not 0.5 <= args.speed <= 2:
+        raise SkillError("Speech speed must be between 0.5 and 2")
+    if not -12 <= args.pitch <= 12:
+        raise SkillError("Speech pitch must be between -12 and 12")
+    body = {
+        "audio_man": args.voice_task_id or args.public_voice_id,
+        "text": {"text": args.text}, "speed": args.speed, "pitch": args.pitch,
+    }
+    if args.aigc_watermark:
+        body["aigc_watermark"] = True
+    return submit("/create_audio_task", body)
+
+
 def create_video(args):
     if not 0.5 <= args.speed <= 2:
         raise SkillError("Speech speed must be between 0.5 and 2")
@@ -134,12 +156,19 @@ def status(args):
     return json.dumps({key: result[key] for key in fields if key in result}, ensure_ascii=False)
 
 
+def tts_status(args):
+    result = trapi_json(CHANJING + "/audio_task_state", {"task_id": args.id})
+    if not isinstance(result, dict) or result.get("id") != args.id or result.get("type") != "tts":
+        raise SkillError("TRAPI did not return the requested TTS task status")
+    return json.dumps(result, ensure_ascii=False)
+
+
 def download(args):
-    path = f"/v1/tasks/{args.id}/artifacts/video/content"
+    path = f"/v1/tasks/{args.id}/artifacts/{args.type}/content"
     with HTTP.open(trapi_request(path), timeout=120) as response:
         mime = response.headers.get_content_type()
-        if not mime.startswith("video/") and mime != "application/octet-stream":
-            raise SkillError("TRAPI did not return video content")
+        if not mime.startswith(f"{args.type}/") and mime != "application/octet-stream":
+            raise SkillError(f"TRAPI did not return {args.type} content")
         output = args.output.open("xb")
         try:
             with output:
@@ -147,7 +176,7 @@ def download(args):
                 size = output.tell()
                 length = response.headers.get("Content-Length")
                 if not size or (length is not None and size != int(length)):
-                    raise SkillError("The video download is incomplete")
+                    raise SkillError(f"The {args.type} download is incomplete")
         except BaseException:
             args.output.unlink()
             raise
@@ -171,6 +200,16 @@ def main():
     voice.add_argument("--language", choices=("cn", "en"), default="cn")
     voice.set_defaults(run=create_voice)
 
+    tts = commands.add_parser("create-tts", help="synthesize standalone speech from text")
+    voices = tts.add_mutually_exclusive_group(required=True)
+    voices.add_argument("--voice-task-id", type=task_id)
+    voices.add_argument("--public-voice-id", type=public_voice_id)
+    tts.add_argument("--text", required=True)
+    tts.add_argument("--speed", type=float, default=1.0)
+    tts.add_argument("--pitch", type=float, default=0.0)
+    tts.add_argument("--aigc-watermark", action="store_true")
+    tts.set_defaults(run=create_tts)
+
     video = commands.add_parser("create-video", help="generate a talking video from text")
     video.add_argument("--person-task-id", required=True, type=task_id)
     video.add_argument("--voice-task-id", type=task_id)
@@ -183,8 +222,13 @@ def main():
     query.add_argument("--id", required=True, type=task_id)
     query.set_defaults(run=status)
 
-    result = commands.add_parser("download", help="save a completed talking video")
+    tts_query = commands.add_parser("tts-status", help="query speech status, duration, and subtitles")
+    tts_query.add_argument("--id", required=True, type=task_id)
+    tts_query.set_defaults(run=tts_status)
+
+    result = commands.add_parser("download", help="save a completed audio or video result")
     result.add_argument("--id", required=True, type=task_id)
+    result.add_argument("--type", choices=("video", "audio"), default="video")
     result.add_argument("--output", required=True, type=Path)
     result.set_defaults(run=download)
 
